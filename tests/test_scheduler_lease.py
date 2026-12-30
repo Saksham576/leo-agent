@@ -334,11 +334,140 @@ async def test_app_takes_over_after_crashed_holder_expires(env, monkeypatch):
         env.clock.advance(seconds=31)
         await asyncio.wait_for(ticking.wait(), timeout=2)
         assert (await app.scheduler.lease.status())["held_by_me"]
-        send.assert_awaited_once()
-        assert send.await_args.args[:2] == ("telegram", "operator")
+        # A crashed holder's lease expires within the TTL; the wait is short
+        # and self-heals, so no alarm goes out (issue #529).
+        send.assert_not_awaited()
     finally:
         await app.shutdown()
     assert await holder.read() is None
+
+
+async def test_standby_notice_waits_until_past_the_grace_window(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from leo.core.app import LeoApp
+
+    holder = _lease(env.clock, "live-holder", ttl=300.0)
+    await holder.acquire()
+    app = LeoApp(env.settings)
+    await app.initialize()
+    app.scheduler.lease = _lease(env.clock, "replacement")
+    monkeypatch.setattr(SchedulerLease, "heartbeat_interval", property(lambda _: 0.01))
+    monkeypatch.setattr("leo.core.app.owner_process_alive", lambda owner: True)
+    ticking = asyncio.Event()
+
+    async def tick():
+        ticking.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(app.scheduler, "tick", tick)
+    notify = env.settings.security.notify
+    notify.enabled, notify.channel, notify.target = True, "telegram", "operator"
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+
+    async def send(*args, **kwargs):
+        return {"success": True, "delivered": True}
+
+    send = AsyncMock(side_effect=send)
+    monkeypatch.setattr(app.gateway, "send", send)
+
+    async def settle(rounds: int = 20) -> None:
+        for _ in range(rounds):
+            await asyncio.sleep(0.01)
+
+    try:
+        await app.start_background(inbound=False)
+        # Let the standby coroutine start so its grace window begins at t0.
+        await asyncio.sleep(0.05)
+        # 30 seconds in: still inside the grace window, nothing sent.
+        env.clock.advance(seconds=31)
+        await settle()
+        assert send.await_count == 0
+
+        # Past 60 seconds with a live holder: exactly one notice.
+        env.clock.advance(seconds=31)
+        await settle()
+        assert send.await_count == 1
+        assert send.await_args.args[:2] == ("telegram", "operator")
+        assert "without scheduling" not in send.await_args.args[2]
+
+        # Still waiting later: do not repeat the notice.
+        env.clock.advance(seconds=30)
+        await settle()
+        assert send.await_count == 1
+
+        # The holder's lease finally expires and we take over.
+        env.clock.advance(seconds=300)
+        await asyncio.wait_for(ticking.wait(), timeout=2)
+        assert (await app.scheduler.lease.status())["held_by_me"]
+    finally:
+        await app.shutdown()
+
+
+async def test_standby_notice_suppressed_for_dead_holder_past_grace(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from leo.core.app import LeoApp
+
+    holder = _lease(env.clock, "dead-holder", ttl=300.0)
+    await holder.acquire()
+    app = LeoApp(env.settings)
+    await app.initialize()
+    app.scheduler.lease = _lease(env.clock, "replacement")
+    monkeypatch.setattr(SchedulerLease, "heartbeat_interval", property(lambda _: 0.01))
+    monkeypatch.setattr("leo.core.app.owner_process_alive", lambda owner: False)
+    ticking = asyncio.Event()
+
+    async def tick():
+        ticking.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(app.scheduler, "tick", tick)
+    notify = env.settings.security.notify
+    notify.enabled, notify.channel, notify.target = True, "telegram", "operator"
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+    send = AsyncMock(return_value={"success": True, "delivered": True})
+    monkeypatch.setattr(app.gateway, "send", send)
+
+    async def settle(rounds: int = 20) -> None:
+        for _ in range(rounds):
+            await asyncio.sleep(0.01)
+
+    try:
+        await app.start_background(inbound=False)
+        env.clock.advance(seconds=61)
+        await settle()
+        # The holder is gone: the lease will self-heal when its TTL runs out.
+        assert send.await_count == 0
+        env.clock.advance(seconds=300)
+        await asyncio.wait_for(ticking.wait(), timeout=2)
+        assert (await app.scheduler.lease.status())["held_by_me"]
+    finally:
+        await app.shutdown()
+
+
+def test_owner_process_alive_judges_only_same_host_same_boot(monkeypatch):
+    import os
+    import socket
+
+    from leo.schedules import lease as lease_mod
+
+    host = socket.gethostname()
+    boot = lease_mod._boot_id()
+    assert lease_mod.owner_process_alive(f"{host}:{os.getpid()}:{boot}:abcd") is True
+    # A different host or boot cannot be judged from here.
+    assert lease_mod.owner_process_alive(f"other-host:{os.getpid()}:{boot}:abcd") is None
+    assert lease_mod.owner_process_alive(f"{host}:{os.getpid()}:otherboot:abcd") is None
+    # Malformed ids are not judged.
+    assert lease_mod.owner_process_alive("crashed") is None
+    assert lease_mod.owner_process_alive(f"{host}:notapid:{boot}:abcd") is None
+    # A pid that is definitely gone reads as dead.
+    monkeypatch.setattr(lease_mod.os, "kill", _raise_process_lookup_error)
+    assert lease_mod.owner_process_alive(f"{host}:999999:{boot}:abcd") is False
+
+
+def _raise_process_lookup_error(pid, sig):  # pragma: no cover - helper
+    raise ProcessLookupError
 
 
 @pytest.mark.parametrize("strict", [False, True])

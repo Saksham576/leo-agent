@@ -77,7 +77,7 @@ from ..schedules.execution import (
     apply_wrap_response,
     record_session_note,
 )
-from ..schedules.lease import SchedulerLeaseHeld
+from ..schedules.lease import SchedulerLeaseHeld, owner_process_alive
 from ..schedules.service import ScheduleService
 from ..schedules.store import ScheduleStore
 from ..schedules.batch import schedule_round_tags
@@ -141,6 +141,10 @@ class TurnStopped(Exception):
 # Default tool-executing rounds per chat turn. An operator can raise it with
 # settings.max_chat_tool_rounds; this constant is only the fallback.
 MAX_CHAT_TOOL_ROUNDS = 250
+
+# Crash restarts wait out a dead process's 30s scheduler lease in seconds, so a
+# standby notice is only useful once the wait outlives that (issue #529).
+STANDBY_NOTICE_SECONDS = 60.0
 
 # One matched procedure is injected before work starts; the rest of the library
 # stays behind the cheap index so a long SKILL.md cannot fill every turn.
@@ -1494,36 +1498,59 @@ class LeoApp:
             _LOG.warning("poll gap notice failed", extra={"channel": channel, "error": str(exc)})
 
     async def _scheduler_standby(self) -> None:
-        """Wait for ownership in the same task shutdown cancels and awaits."""
+        """Wait for ownership in the same task shutdown cancels and awaits.
+
+        A crash restart waits out the dead process's lease in seconds, so the
+        operator is only told once standby has outlived that (issue #529): an
+        alarm for an 11-second wait trains people to ignore the real one.
+        """
         from .restart_notice import _configured_target
 
         target = _configured_target(self)
-        if target and not os.getenv("LEO_NO_NOTIFY"):
-            try:
-                async with asyncio.timeout(5):
-                    result = await self.gateway.send(
-                        *target,
-                        "LEO is running without scheduling on this instance. "
-                        "Another process holds the scheduler lease. I will retry "
-                        "automatically. Use /schedule status to check the holder.",
-                        persist_message=False,
-                    )
-                if result.get("success") is False or result.get("delivered") is False:
-                    _LOG.warning("scheduler standby notice not delivered")
-            except Exception:  # A failed notice must not stop recovery.
-                _LOG.warning("scheduler standby notice failed")
+        notify = bool(target) and not os.getenv("LEO_NO_NOTIFY")
+        lease = self.scheduler.lease
+        started = lease.epoch()
+        notified = False
 
         while True:
-            await asyncio.sleep(self.scheduler.lease.heartbeat_interval)
+            await asyncio.sleep(lease.heartbeat_interval)
+            holder: str | None = None
             try:
                 await self.scheduler.start_lease()
                 break
-            except SchedulerLeaseHeld:
-                continue
+            except SchedulerLeaseHeld as exc:
+                holder = exc.owner
             except Exception as exc:  # Retry transient database failures too.
                 _LOG.warning("scheduler lease retry failed", extra={"error": str(exc)})
+            if notified or not notify:
+                continue
+            if lease.epoch() - started < STANDBY_NOTICE_SECONDS:
+                continue
+            # A dead holder frees the lease when the TTL runs out; that is the
+            # normal crash path, not something to alarm the operator about.
+            if holder is not None and owner_process_alive(holder) is False:
+                continue
+            notified = True
+            await self._send_standby_notice(target)
         _LOG.info("scheduler lease acquired after standby")
         await self._scheduler_loop()
+
+    async def _send_standby_notice(self, target: tuple[str, str]) -> None:
+        """Best-effort notice; a failed send must never stop recovery."""
+        try:
+            async with asyncio.timeout(5):
+                result = await self.gateway.send(
+                    *target,
+                    "LEO has been waiting more than a minute for the scheduler "
+                    "lease, so scheduled jobs are not running. Another process "
+                    "may hold it. I will keep retrying automatically. Use "
+                    "/schedule status to check the holder.",
+                    persist_message=False,
+                )
+            if result.get("success") is False or result.get("delivered") is False:
+                _LOG.warning("scheduler standby notice not delivered")
+        except Exception:  # A failed notice must not stop recovery.
+            _LOG.warning("scheduler standby notice failed")
 
     async def _scheduler_loop(self) -> None:
         """Scheduled work, durable dispatch and terminal delivery."""

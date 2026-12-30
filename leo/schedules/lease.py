@@ -86,6 +86,41 @@ def owner_id() -> str:
     return f"{host}:{os.getpid()}:{_boot_id()}:{_PROCESS_NONCE}"
 
 
+def owner_process_alive(owner: str) -> bool | None:
+    """Whether the lease owner's process is still alive on this host.
+
+    Returns ``True`` for a live pid, ``False`` for a pid that is gone, and
+    ``None`` when the liveness cannot be judged from here: a different host,
+    a different boot, a malformed owner id, or an inconclusive probe. A
+    reused pid reads as alive; that only delays a notice, never suppresses
+    one wrongly.
+    """
+    try:
+        host, pid_text, boot, _nonce = str(owner).rsplit(":", 3)
+        pid = int(pid_text)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        current_host = socket.gethostname()
+    except OSError:  # pragma: no cover - defensive
+        return None
+    if host != current_host or boot != _boot_id():
+        return None
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
 @dataclass(frozen=True)
 class LeaseRecord:
     """One decoded lease row."""
@@ -173,6 +208,14 @@ class SchedulerLease:
     @property
     def heartbeat_interval(self) -> float:
         return self.ttl_seconds / HEARTBEAT_FRACTION
+
+    def epoch(self) -> float:
+        """Current time on this lease's clock as a UTC epoch.
+
+        Public so a standby waiter can measure how long it has waited on the
+        same clock that decides lease expiry (tests advance that clock).
+        """
+        return self._epoch()
 
     # -- durable operations --------------------------------------------
     async def read(self) -> LeaseRecord | None:
