@@ -510,11 +510,19 @@ def _verification_deadline(receipt: Receipt) -> datetime | None:
     process answer healthy. Startup reconciliation runs inside the new
     process, whose inbound loop can start before the HTTP health endpoint
     accepts connections, so a missing probe result early in that window is
-    a startup race, not a failed update. A short grace covers the gap
-    between receipt creation and supervisor spawn.
+    a startup race, not a failed update. The window is anchored at
+    ``verify_started_at`` (recorded when the supervisor spawns), not the
+    receipt's ``started_at``: the receipt is created at the start of the
+    apply phase, and a slow snapshot/checkout/dependency install could
+    otherwise eat the whole window before the restart even happens.
+    Receipts written before ``verify_started_at`` existed fall back to
+    ``started_at``/``finished_at``. A short grace covers the gap between
+    supervisor spawn and the restart taking effect.
     """
-    started = _parse_iso(receipt.data.get("started_at")) or _parse_iso(
-        receipt.data.get("finished_at")
+    started = (
+        _parse_iso(receipt.data.get("verify_started_at"))
+        or _parse_iso(receipt.data.get("started_at"))
+        or _parse_iso(receipt.data.get("finished_at"))
     )
     if started is None:
         return None

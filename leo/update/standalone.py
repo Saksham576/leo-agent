@@ -33,7 +33,7 @@ from . import verify
 from .lock import LockHeld, UpdateLock, lock_path
 from .manager import SCHEMA_FILES, snapshot_needed
 from .progress import stage
-from .receipt import ReceiptStore, _positive_int, utcnow
+from .receipt import ReceiptStore, _positive_int, iso, utcnow
 from .rotation import _prune
 from .snapshot import KEEP_DEFAULT, snapshot_database, snapshot_dir
 
@@ -530,6 +530,10 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
                 supervisor_pid=supervisor.pid,
                 supervisor_start_time=supervisor.start_time,
                 verify_timeout=supervisor.timeout,
+                # Fresh wall clock, not the frozen apply-start ``now``:
+                # reconciliation anchors its deadline here so a slow
+                # apply phase cannot consume the verification window.
+                verify_started_at=iso(utcnow()),
             )
             receipt.step("verify", "watching",
                          f"{supervisor.health_url} for {int(supervisor.timeout)}s "

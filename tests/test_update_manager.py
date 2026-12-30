@@ -2039,6 +2039,40 @@ def test_reconcile_fails_after_verification_window_elapses(home):
     assert reloaded.data["verified"] is False
 
 
+def test_reconcile_deadline_anchors_at_verification_start(home):
+    """The receipt is created at the start of the apply phase; a slow
+    snapshot/deps install must not consume the verification window. With
+    an old started_at but a recent verify_started_at, missing health
+    evidence still defers; past verify_started_at + window + grace it
+    terminalizes."""
+    from leo.update.receipt import iso, reconcile_dead_receipt
+
+    t0 = datetime(2026, 12, 30, 12, 48, 52, tzinfo=timezone.utc)
+    verify_start = t0 + timedelta(seconds=300)
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40,
+        pid=99999998, now=t0,
+    )
+    receipt.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234,
+        verify_timeout=120.0, verify_started_at=iso(verify_start),
+    )
+
+    # 40s into the verification window, though 340s after receipt creation.
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=False, serving_pid=None,
+        home=home, now=verify_start + timedelta(seconds=40),
+    ) is False
+    assert store.load(receipt.path).outcome == "running"
+
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=False, serving_pid=None,
+        home=home, now=verify_start + timedelta(seconds=181),
+    ) is True
+    assert store.load(receipt.path).outcome == "failed"
+
+
 def test_reopening_receipt_terminalizes_after_verification_window(home):
     """A pre-#522 supervisor failed the receipt on SIGTERM. Inside the
     window reconciliation defers; after it, the receipt must reach a
