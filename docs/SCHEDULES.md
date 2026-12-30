@@ -344,10 +344,14 @@ so two processes racing for the same lease cannot both win. A stored expiry
 more than an hour in the future is treated as a clock jump and not honoured.
 
 By default a second instance keeps the gateway, outbox and API/dashboard
-running while it waits for the lease. It logs the holder and expiry and sends
-one standby alert to the configured operator when `security.notify` is enabled
-and `LEO_NO_NOTIFY` is unset. With `automation.require_lease: true` it refuses
-to start instead.
+running while it waits for the lease. It logs the holder and expiry. The
+standby alert is deliberately delayed: only if the instance is still waiting
+after a 60-second grace period does it send one standby alert to the
+configured operator (when `security.notify` is enabled and `LEO_NO_NOTIFY` is
+unset), and no alert is sent when the holder process is already gone, because
+its lease then expires on its own. A wait that resolves inside the grace
+period - the normal crash-restart path - sends nothing. With
+`automation.require_lease: true` it refuses to start instead.
 
 The holder renews every TTL/3 and releases the lease on clean shutdown. A
 waiting instance retries every TTL/3 (10 s by default). If the holder crashes,

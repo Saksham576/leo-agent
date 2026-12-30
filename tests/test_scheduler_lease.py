@@ -466,6 +466,100 @@ def test_owner_process_alive_judges_only_same_host_same_boot(monkeypatch):
     assert lease_mod.owner_process_alive(f"{host}:999999:{boot}:abcd") is False
 
 
+def test_owner_process_alive_windows_never_calls_os_kill(monkeypatch):
+    """On Windows os.kill(pid, 0) terminates the holder; probe safely instead."""
+    import socket
+
+    from leo.schedules import lease as lease_mod
+
+    host = socket.gethostname()
+    boot = lease_mod._boot_id()
+    owner = f"{host}:999999:{boot}:abcd"
+
+    def _forbidden_kill(pid, sig):  # pragma: no cover - must never run
+        raise AssertionError("os.kill must not be called on Windows")
+
+    monkeypatch.setattr(lease_mod.sys, "platform", "win32")
+    monkeypatch.setattr(lease_mod.os, "kill", _forbidden_kill)
+    for verdict in (True, False, None):
+        monkeypatch.setattr(
+            lease_mod, "_windows_pid_alive", lambda pid, v=verdict: v
+        )
+        assert lease_mod.owner_process_alive(owner) is verdict
+
+
+def test_windows_pid_alive_probe_semantics(monkeypatch):
+    """The Windows probe judges via OpenProcess/GetExitCodeProcess only."""
+    import ctypes as real_ctypes
+    import sys
+    from types import SimpleNamespace
+
+    from leo.schedules import lease as lease_mod
+
+    class _FakeFunction:
+        def __init__(self, func):
+            self._func = func
+            self.restype = None
+            self.argtypes = None
+
+        def __call__(self, *args):
+            return self._func(*args)
+
+    def run_probe(*, handle, last_error=0, exit_code=259, exit_ok=True):
+        closed = []
+
+        def open_process(access, inherit, pid):
+            assert access == 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+            assert inherit is False
+            assert pid == 4242
+            return handle
+
+        def get_exit_code(handle_arg, code_ptr):
+            assert handle_arg == handle
+            if exit_ok:
+                pointer = real_ctypes.cast(
+                    code_ptr, real_ctypes.POINTER(real_ctypes.c_ulong)
+                )
+                pointer.contents.value = exit_code
+            return exit_ok
+
+        kernel32 = SimpleNamespace(
+            OpenProcess=_FakeFunction(open_process),
+            GetExitCodeProcess=_FakeFunction(get_exit_code),
+            CloseHandle=_FakeFunction(closed.append),
+        )
+        fake_ctypes = SimpleNamespace(
+            WinDLL=lambda name, use_last_error=False: kernel32,
+            c_void_p=real_ctypes.c_void_p,
+            c_ulong=real_ctypes.c_ulong,
+            c_int=real_ctypes.c_int,
+            byref=real_ctypes.byref,
+            get_last_error=lambda: last_error,
+        )
+        monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+        result = lease_mod._windows_pid_alive(4242)
+        return result, closed
+
+    # STILL_ACTIVE reads as alive; any real exit code reads as gone.
+    assert run_probe(handle=123, exit_code=259) == (True, [123])
+    assert run_probe(handle=123, exit_code=0) == (False, [123])
+    # No handle: invalid pid is gone, access denied exists, else unjudged.
+    assert run_probe(handle=0, last_error=87) == (False, [])
+    assert run_probe(handle=0, last_error=5) == (True, [])
+    assert run_probe(handle=0, last_error=6) == (None, [])
+    # A failed exit-code read is inconclusive, and the handle still closes.
+    assert run_probe(handle=123, exit_ok=False) == (None, [123])
+
+    # A broken probe is inconclusive, never an exception.
+    def broken_windll(name, use_last_error=False):
+        raise OSError("no kernel32")
+
+    monkeypatch.setitem(
+        sys.modules, "ctypes", SimpleNamespace(WinDLL=broken_windll)
+    )
+    assert lease_mod._windows_pid_alive(4242) is None
+
+
 def _raise_process_lookup_error(pid, sig):  # pragma: no cover - helper
     raise ProcessLookupError
 

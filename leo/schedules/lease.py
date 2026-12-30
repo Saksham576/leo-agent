@@ -26,6 +26,7 @@ import json
 import os
 import secrets
 import socket
+import sys
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -86,6 +87,48 @@ def owner_id() -> str:
     return f"{host}:{os.getpid()}:{_boot_id()}:{_PROCESS_NONCE}"
 
 
+def _windows_pid_alive(pid: int) -> bool | None:
+    """Probe ``pid`` on Windows without ever signalling it.
+
+    ``os.kill(pid, 0)`` is ``TerminateProcess`` on Windows - it kills the
+    process instead of probing it - so this uses the same
+    ``OpenProcess``/``GetExitCodeProcess`` pattern as ``leo/update/verify.py``
+    and ``leo/update/lock.py``. Returns ``True`` for a running process,
+    ``False`` for a pid that is gone, and ``None`` when the probe cannot
+    judge (the caller then still sends the delayed standby notice).
+    """
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # Handles are pointer-sized; the default int return would truncate
+        # them on 64-bit Windows.
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        # PROCESS_QUERY_LIMITED_INFORMATION: enough to read the exit code.
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: no such pid
+                return False
+            if error == 5:  # ERROR_ACCESS_DENIED: it exists, cannot query it
+                return True
+            return None
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - an inconclusive probe must not raise
+        return None
+
+
 def owner_process_alive(owner: str) -> bool | None:
     """Whether the lease owner's process is still alive on this host.
 
@@ -110,6 +153,9 @@ def owner_process_alive(owner: str) -> bool | None:
         return None
     if pid == os.getpid():
         return True
+    if sys.platform == "win32":
+        # Never os.kill here: on Windows it terminates the holder.
+        return _windows_pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
