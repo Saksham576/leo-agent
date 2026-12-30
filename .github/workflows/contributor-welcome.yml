@@ -91,6 +91,28 @@ jobs:
                 continue;
               }
 
+              // Dynamic merged thank-you: only a first merged PR earns
+              // "now in the contributors list". Returning contributors
+              // get a count-aware message instead of the same line again.
+              let mergedCount = 1;
+              if (!isWelcome) {
+                const search = await github.rest.search.issuesAndPullRequests({
+                  q: `repo:${context.repo.owner}/${context.repo.repo} author:${author} is:pr is:merged`,
+                  per_page: 1,
+                });
+                mergedCount = Math.max(1, search.data.total_count || 1);
+              }
+              const ordinal = (n) => {
+                const s = ['th', 'st', 'nd', 'rd'];
+                const v = n % 100;
+                return n + (s[(v - 20) % 10] || s[v] || s[0]);
+              };
+              const returningLines = [
+                `That is your ${ordinal(mergedCount)} merged PR in LEO. Thank you for coming back, @${author}!`,
+                `Merged again. This is merged PR number ${mergedCount} from you, @${author} — appreciated.`,
+                `Another one in. ${mergedCount} merged PRs from you now, @${author}. Thanks for sticking with LEO.`,
+              ];
+
               const body = isWelcome
                 ? [
                     marker,
@@ -103,14 +125,21 @@ jobs:
                     '',
                     `If LEO is useful to you, starring the repo (${repoUrl}) helps other people find it. That is completely optional: it is not needed for review or merge. Once this PR is merged, you will appear in the contributors list automatically.`,
                   ].join('\n')
-                : [
-                    marker,
-                    `Merged. Thank you, @${author}!`,
-                    '',
-                    'You are now in the contributors list for LEO.',
-                    '',
-                    `If you enjoyed contributing, a star on the repo (${repoUrl}) or sharing it with someone who might find LEO useful helps the project grow. Entirely optional, and thanks again either way.`,
-                  ].join('\n');
+                : mergedCount <= 1
+                  ? [
+                      marker,
+                      `Merged. Thank you, @${author}!`,
+                      '',
+                      'You are now in the contributors list for LEO.',
+                      '',
+                      `If you enjoyed contributing, a star on the repo (${repoUrl}) or sharing it with someone who might find LEO useful helps the project grow. Entirely optional, and thanks again either way.`,
+                    ].join('\n')
+                  : [
+                      marker,
+                      returningLines[mergedCount % returningLines.length],
+                      '',
+                      'You will be credited with this PR in the next release notes.',
+                    ].join('\n');
 
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
