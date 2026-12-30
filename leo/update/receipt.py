@@ -25,7 +25,7 @@ import os
 import subprocess
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -482,6 +482,54 @@ def _failed_by_supervisor_termination(receipt: Receipt) -> bool:
     return False
 
 
+_RECONCILE_GRACE_SECONDS = 60.0
+
+
+def _parse_iso(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        value = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _verification_deadline(receipt: Receipt) -> datetime | None:
+    """When absent health evidence may finally be treated as failure.
+
+    The detached supervisor gets the full verify timeout to see the new
+    process answer healthy. Startup reconciliation runs inside the new
+    process, whose inbound loop can start before the HTTP health endpoint
+    accepts connections, so a missing probe result early in that window is
+    a startup race, not a failed update. A short grace covers the gap
+    between receipt creation and supervisor spawn.
+    """
+    started = _parse_iso(receipt.data.get("started_at")) or _parse_iso(
+        receipt.data.get("finished_at")
+    )
+    if started is None:
+        return None
+    raw_timeout = receipt.data.get("verify_timeout")
+    try:
+        timeout = float(raw_timeout) if raw_timeout is not None else 0.0
+    except (TypeError, ValueError):
+        timeout = 0.0
+    if not 10.0 <= timeout <= 3600.0:
+        from .verify import verify_timeout
+
+        timeout = verify_timeout()
+    return started + timedelta(seconds=timeout + _RECONCILE_GRACE_SECONDS)
+
+
 def needs_reconciliation(receipt: Receipt) -> bool:
     """True when a receipt should be checked by dead-supervisor reconciliation."""
     if receipt.has_live_owner():
@@ -509,7 +557,10 @@ def reconcile_dead_receipt(
     a healthy serving process with a different pid; when ``baseline_pid`` is
     missing (e.g. a receipt created before pre-update pid capture), a healthy
     process on the target commit/version (not matching the dead updater pid)
-    still verifies rather than sending a false failure alarm.
+    still verifies rather than sending a false failure alarm. Missing health
+    evidence before the verification deadline defers instead of finalizing
+    failure: startup reconciliation can run before the health endpoint of
+    the new process accepts connections.
     """
     if not needs_reconciliation(receipt):
         return False
@@ -595,10 +646,40 @@ def reconcile_dead_receipt(
                 "Reconciled dead-supervisor receipt %s as verified (%s, pid=%s)",
                 fresh.id, label, actual_pid,
             )
-        elif reopening:
+        elif (
+            restarted
+            and not on_previous
+            and not fresh.data.get("rolled_back")
+            and (deadline := _verification_deadline(fresh)) is not None
+            and _as_utc(now or utcnow()) < deadline
+        ):
+            # No positive failure evidence yet, and the supervisor's own
+            # verification window has not elapsed. The notice loop retries
+            # every few seconds; once health answers under a new pid the
+            # branch above verifies and prunes. Finalizing here is what sent
+            # the false 'could not verify' warning seconds after startup.
             receipt.path = fresh.path
             receipt.data = fresh.data
             return False
+        elif reopening and not on_previous and not fresh.data.get("rolled_back"):
+            # The window has elapsed without confirmation. Terminalize with
+            # a fresh step so needs_reconciliation() stops deferring and the
+            # failure warning can finally be delivered.
+            fresh.step(
+                "verify", "failed",
+                "reconciled after supervisor exit: target version not "
+                "confirmed healthy within the verification window",
+                now=now,
+            )
+            fresh.finish(
+                "failed", now=now, verified=False,
+                snapshots_pruned=0, pruned_snapshot_names=[],
+            )
+            _log.warning(
+                "Reconciled dead-supervisor receipt %s as failed "
+                "(verification window elapsed)",
+                fresh.id,
+            )
         else:
             rolled_back = bool(fresh.data.get("rolled_back") or (restarted and on_previous))
             if rolled_back:

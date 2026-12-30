@@ -529,6 +529,7 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
             receipt.update(
                 supervisor_pid=supervisor.pid,
                 supervisor_start_time=supervisor.start_time,
+                verify_timeout=supervisor.timeout,
             )
             receipt.step("verify", "watching",
                          f"{supervisor.health_url} for {int(supervisor.timeout)}s "

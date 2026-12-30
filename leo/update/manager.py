@@ -905,6 +905,7 @@ class UpdateManager:
             receipt.update(
                 supervisor_pid=supervisor.pid,
                 supervisor_start_time=supervisor.start_time,
+                verify_timeout=supervisor.timeout,
             )
             receipt.step(
                 "verify", "watching",

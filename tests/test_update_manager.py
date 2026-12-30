@@ -15,7 +15,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -54,6 +54,25 @@ def _git_map(overrides=None, calls=None):
         return mapping.get(args, (0, ""))
 
     return fake_git
+
+
+_aged_receipt_counter = 0
+
+
+def _create_aged_receipt(store, **kwargs):
+    """A receipt whose verification window has already elapsed.
+
+    Reconciliation defers failure while the window is open (startup race),
+    so tests that expect a terminal failure must age the receipt past it.
+    Timestamps still increase so latest.json keeps pointing at the newest.
+    """
+    global _aged_receipt_counter
+    _aged_receipt_counter += 1
+    kwargs.setdefault(
+        "now",
+        datetime.now(timezone.utc) - timedelta(hours=1) + timedelta(seconds=_aged_receipt_counter),
+    )
+    return store.create(**kwargs)
 
 
 @pytest.fixture
@@ -1340,7 +1359,7 @@ def test_dead_supervisor_old_process_still_answering_not_verified(root, home, tm
     ]
 
     store = ReceiptStore(home)
-    receipt = store.create(
+    receipt = _create_aged_receipt(store,
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
     )
     receipt.update(
@@ -1363,7 +1382,7 @@ def test_dead_supervisor_old_process_still_answering_not_verified(root, home, tm
     assert all(p.exists() for p in copies)
 
     # With baseline_pid recorded, a health payload without a pid cannot prove a new process.
-    no_health_pid = store.create(
+    no_health_pid = _create_aged_receipt(store,
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
     )
     no_health_pid.update(
@@ -1379,7 +1398,7 @@ def test_dead_supervisor_old_process_still_answering_not_verified(root, home, tm
     assert all(p.exists() for p in copies)
 
     # Without baseline_pid, a serving pid matching the updater pid still fails.
-    same_as_updater = store.create(
+    same_as_updater = _create_aged_receipt(store,
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
     )
     same_as_updater.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
@@ -1426,7 +1445,7 @@ def test_dead_supervisor_missing_baseline_pid_verifies_when_on_target_and_health
     assert [p for p in copies if p.exists()] == copies[-2:]
 
     # Missing baseline_pid + health payload without a pid must NOT verify or prune.
-    no_pid = store.create(
+    no_pid = _create_aged_receipt(store,
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
     )
     no_pid.update(restarted=True, supervisor_pid=99999999, snapshot_keep=1)
@@ -1440,7 +1459,7 @@ def test_dead_supervisor_missing_baseline_pid_verifies_when_on_target_and_health
     assert [p for p in copies if p.exists()] == copies[-2:]
 
     # Missing baseline_pid still fails if health is down.
-    unhealthy = store.create(
+    unhealthy = _create_aged_receipt(store,
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
     )
     unhealthy.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
@@ -1539,7 +1558,7 @@ def test_notices_deliver_reconciles_dead_supervisor_new_vs_old_pid(tmp_path, mon
     ]
 
     store = ReceiptStore(home)
-    old_receipt = store.create(
+    old_receipt = _create_aged_receipt(store,
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
     )
     old_receipt.update(
@@ -1942,3 +1961,121 @@ def test_notices_deliver_reopens_sigterm_failed_receipt(tmp_path, monkeypatch):
     assert [p for p in copies if p.exists()] == copies[-2:]
 
 
+
+
+def test_reconcile_defers_failure_until_verification_window_elapses(home, tmp_path):
+    """Startup race (receipt ae207db3): reconciliation ran ~40s into the
+    120s window, before the new process's health endpoint could answer,
+    and finalized a healthy update as failed. Missing evidence inside the
+    window must defer; a later healthy probe verifies and prunes."""
+    from leo.update.receipt import reconcile_dead_receipt
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(4)
+    ]
+    t0 = datetime(2026, 12, 30, 12, 48, 52, tzinfo=timezone.utc)
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40,
+        pid=99999998, now=t0,
+    )
+    receipt.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234,
+        snapshot_keep=2, verify_timeout=120.0,
+    )
+    receipt.step(
+        "verify", "interrupted",
+        "verification supervisor stopped (signal 15); deferring to startup reconciliation",
+        now=t0 + timedelta(seconds=9),
+    )
+
+    # Health endpoint not answering yet, well inside the window: defer.
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=False, serving_pid=None,
+        home=home, now=t0 + timedelta(seconds=40),
+    ) is False
+    reloaded = store.load(receipt.path)
+    assert reloaded.outcome == "running"
+    assert reloaded.data["finished_at"] is None
+    assert all(p.exists() for p in copies)
+
+    # Seconds later the new process answers healthy under a new pid.
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=True, serving_pid=5678,
+        home=home, now=t0 + timedelta(seconds=50),
+    ) is True
+    reloaded = store.load(receipt.path)
+    assert reloaded.outcome == "success"
+    assert reloaded.data["verified"] is True
+    assert reloaded.data["snapshots_pruned"] == 2
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+
+def test_reconcile_fails_after_verification_window_elapses(home):
+    from leo.update.receipt import reconcile_dead_receipt
+
+    t0 = datetime(2026, 12, 30, 12, 48, 52, tzinfo=timezone.utc)
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40,
+        pid=99999998, now=t0,
+    )
+    receipt.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234,
+        verify_timeout=120.0,
+    )
+    # 120s window + 60s grace elapsed with no health evidence: terminal.
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=False, serving_pid=None,
+        home=home, now=t0 + timedelta(seconds=181),
+    ) is True
+    reloaded = store.load(receipt.path)
+    assert reloaded.outcome == "failed"
+    assert reloaded.data["verified"] is False
+
+
+def test_reopening_receipt_terminalizes_after_verification_window(home):
+    """A pre-#522 supervisor failed the receipt on SIGTERM. Inside the
+    window reconciliation defers; after it, the receipt must reach a
+    terminal state so the failure warning is delivered, not deferred
+    forever."""
+    from leo.update.receipt import needs_reconciliation, reconcile_dead_receipt
+
+    t0 = datetime(2026, 12, 30, 12, 48, 52, tzinfo=timezone.utc)
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40,
+        pid=99999998, now=t0,
+    )
+    receipt.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234,
+        verify_timeout=120.0,
+    )
+    receipt.step(
+        "verify", "failed",
+        "verification supervisor exited before completion (signal 15)",
+        now=t0 + timedelta(seconds=9),
+    )
+    receipt.finish(
+        "failed", now=t0 + timedelta(seconds=9), verified=False,
+        snapshots_pruned=0, pruned_snapshot_names=[],
+    )
+
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=False, serving_pid=None,
+        home=home, now=t0 + timedelta(seconds=40),
+    ) is False
+    assert needs_reconciliation(store.load(receipt.path)) is True
+
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=False, serving_pid=None,
+        home=home, now=t0 + timedelta(seconds=181),
+    ) is True
+    reloaded = store.load(receipt.path)
+    assert reloaded.outcome == "failed"
+    assert needs_reconciliation(reloaded) is False
