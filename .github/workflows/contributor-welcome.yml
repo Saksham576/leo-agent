@@ -52,6 +52,10 @@ jobs:
               return response.data;
             });
 
+            // Per-author merged-at timestamps, filled lazily below so
+            // several PRs from one author in a scan page the list once.
+            const mergedAtByAuthor = new Map();
+
             for (const pr of prs) {
               // Isolate per-PR failures: one bad entry (deleted author,
               // locked conversation, transient API error) must not abort
@@ -94,13 +98,27 @@ jobs:
               // Dynamic merged thank-you: only a first merged PR earns
               // "now in the contributors list". Returning contributors
               // get a count-aware message instead of the same line again.
+              // Count merges at or before THIS PR's merge time, from the
+              // pulls list rather than the search index: a scan-time
+              // search count gives two PRs merged in one interval the
+              // same ordinal, and index lag can miss a just-merged PR
+              // and mislabel a second merge as a first.
               let mergedCount = 1;
               if (!isWelcome) {
-                const search = await github.rest.search.issuesAndPullRequests({
-                  q: `repo:${context.repo.owner}/${context.repo.repo} author:${author} is:pr is:merged`,
-                  per_page: 1,
-                });
-                mergedCount = Math.max(1, search.data.total_count || 1);
+                if (!mergedAtByAuthor.has(author)) {
+                  const all = await github.paginate(github.rest.pulls.list, {
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    state: 'all',
+                    per_page: 100,
+                  });
+                  mergedAtByAuthor.set(author, all
+                    .filter((p) => p.user && p.user.login === author && p.merged_at)
+                    .map((p) => new Date(p.merged_at).getTime()));
+                }
+                const thisMerge = new Date(pr.merged_at).getTime();
+                mergedCount = Math.max(1, mergedAtByAuthor.get(author)
+                  .filter((t) => t <= thisMerge).length);
               }
               const ordinal = (n) => {
                 const s = ['th', 'st', 'nd', 'rd'];
