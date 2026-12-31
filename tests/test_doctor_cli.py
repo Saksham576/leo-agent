@@ -12,7 +12,8 @@ import yaml
 from typer.testing import CliRunner
 
 from leo import db
-from leo.doctor import run_diagnostics
+from leo.config import Settings
+from leo.doctor import _models_check, run_diagnostics
 from leo.interfaces import cli as cli_mod
 from leo.models.catalog import ProbeResult
 
@@ -379,3 +380,65 @@ def test_doctor_service_row_finds_a_system_scope_unit(monkeypatch: Any) -> None:
     assert result["scope"] == "system"
     assert "running" in result["detail"]
     assert "no service unit installed" not in result["detail"]
+
+
+def _vision_settings(vision: dict[str, Any], providers: dict[str, Any] | None = None) -> Settings:
+    return Settings.model_validate({
+        "models": {
+            "default": "main",
+            "providers": providers or {"main": {"kind": "mock", "model": "m1"}},
+            "vision": vision,
+        },
+    })
+
+
+def test_doctor_models_check_fails_for_ghost_vision_slot(tmp_path: Any) -> None:
+    settings = _vision_settings({"enabled": True, "provider": "ghost-vision"})
+    ok, detail = _models_check(settings, tmp_path / "leo.yaml").run()
+    assert not ok
+    assert "vision=ghost-vision (not configured)" in detail
+
+
+def test_doctor_models_check_fails_for_disabled_or_model_less_vision_slot(
+    tmp_path: Any,
+) -> None:
+    providers = {
+        "main": {"kind": "mock", "model": "m1"},
+        "eyes-off": {"kind": "mock", "model": "m2", "enabled": False},
+        "eyes-blank": {"kind": "mock", "model": ""},
+    }
+    ok, detail = _models_check(
+        _vision_settings({"enabled": True, "provider": "eyes-off"}, providers),
+        tmp_path / "leo.yaml",
+    ).run()
+    assert not ok and "vision=eyes-off (disabled)" in detail
+    ok, detail = _models_check(
+        _vision_settings({"enabled": True, "provider": "eyes-blank"}, providers),
+        tmp_path / "leo.yaml",
+    ).run()
+    assert not ok and "vision=eyes-blank (no model id)" in detail
+
+
+def test_doctor_models_check_ignores_disabled_or_off_vision(tmp_path: Any) -> None:
+    for vision in (
+        {"enabled": False, "provider": "ghost-vision"},
+        {"enabled": True, "mode": "off", "provider": "ghost-vision"},
+    ):
+        ok, detail = _models_check(
+            _vision_settings(vision), tmp_path / "leo.yaml"
+        ).run()
+        assert ok, detail
+        assert "ghost-vision" not in detail
+
+
+def test_doctor_models_check_passes_for_valid_vision_slot(tmp_path: Any) -> None:
+    providers = {
+        "main": {"kind": "mock", "model": "m1"},
+        "eyes": {"kind": "mock", "model": "m2"},
+    }
+    ok, detail = _models_check(
+        _vision_settings({"enabled": True, "provider": "eyes"}, providers),
+        tmp_path / "leo.yaml",
+    ).run()
+    assert ok
+    assert detail == "default=main, vision=eyes"
