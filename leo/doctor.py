@@ -228,7 +228,16 @@ def _models_check(settings: Settings, path: Path) -> _Check:
         default = declared.get("default", settings.models.default)
         fallback = declared.get("fallback", settings.models.fallback)
         problems: list[str] = []
-        for role, name in (("default", default), ("fallback", fallback)):
+        roles = [("default", default), ("fallback", fallback)]
+        vision_cfg = settings.models.vision
+        vision_active = (
+            vision_cfg.enabled and vision_cfg.mode != "off" and bool(vision_cfg.provider)
+        )
+        if vision_active:
+            # An enabled vision slot must resolve like default/fallback;
+            # otherwise doctor calls a broken image setup healthy.
+            roles.append(("vision", vision_cfg.provider))
+        for role, name in roles:
             if not name:
                 continue
             provider = providers.get(name)
@@ -243,9 +252,8 @@ def _models_check(settings: Settings, path: Path) -> _Check:
         parts = [f"default={default}"]
         if fallback:
             parts.append(f"fallback={fallback}")
-        vision = settings.models.vision.provider
-        if vision:
-            parts.append(f"vision={vision}")
+        if vision_active:
+            parts.append(f"vision={vision_cfg.provider}")
         return True, ", ".join(parts)
 
     return _Check("models", run)
