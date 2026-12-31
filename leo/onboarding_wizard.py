@@ -99,9 +99,12 @@ def write_env_file(path: str | Path, updates: dict[str, str]) -> Path:
         entry = line.strip()
         candidate = entry[len("export "):].lstrip() if entry.startswith("export ") else entry
         name = candidate.split("=", 1)[0].strip() if "=" in candidate else ""
-        if name in updates and name not in replaced:
-            rendered.append(f"{name}={shlex.quote(updates[name])}")
-            replaced.add(name)
+        if name in updates:
+            if name not in replaced:
+                rendered.append(f"{name}={shlex.quote(updates[name])}")
+                replaced.add(name)
+            # Later duplicates of an updated name are dropped: readers take
+            # the last line, so keeping one would shadow the new value.
         else:
             rendered.append(line)
     for name, value in updates.items():
