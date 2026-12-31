@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from leo.interfaces import cli as cli_mod
 from leo.models.catalog import CatalogResult, ProbeResult
-from leo.onboarding_wizard import WizardAnswers, load_env_file, run_wizard
+from leo.onboarding_wizard import WizardAnswers, load_env_file, run_wizard, write_env_file
 
 FAKE_KEY = "unit-key-123"
 
@@ -785,3 +785,38 @@ def test_onboard_finishing_doctor_uses_the_same_env_file(
     assert result.exit_code == 0, result.output
     assert calls["config"] == str(config)
     assert calls["env_file"] == str(env_file)
+
+
+def test_write_env_file_drops_duplicate_lines_for_updated_name(tmp_path: Any) -> None:
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        "OPENROUTER_API_KEY=old-first\n"
+        "OTHER=keep\n"
+        "OPENROUTER_API_KEY=old-second\n"
+    )
+    write_env_file(env_file, {"OPENROUTER_API_KEY": "new-key"})
+    lines = env_file.read_text().splitlines()
+    assert [line for line in lines if line.startswith("OPENROUTER_API_KEY=")] == [
+        "OPENROUTER_API_KEY=new-key"
+    ]
+    assert load_env_file(env_file) == {"OPENROUTER_API_KEY": "new-key", "OTHER": "keep"}
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_write_env_file_drops_export_duplicate_and_keeps_unrelated(tmp_path: Any) -> None:
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        "# rotated by hand\n"
+        "export OPENROUTER_API_KEY=old-first\n"
+        "OTHER=first\n"
+        "export OPENROUTER_API_KEY=old-second\n"
+        "OTHER=second\n"
+    )
+    write_env_file(env_file, {"OPENROUTER_API_KEY": "new-key"})
+    text = env_file.read_text()
+    assert text.count("OPENROUTER_API_KEY") == 1
+    assert "# rotated by hand" in text
+    # Duplicates of names that are not being updated are left alone.
+    assert "OTHER=first" in text and "OTHER=second" in text
+    assert load_env_file(env_file)["OPENROUTER_API_KEY"] == "new-key"
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
